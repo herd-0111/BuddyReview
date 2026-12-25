@@ -1,0 +1,23 @@
+# Local sessions, file copies and personal settings
+.workbuddy/
+.mcp.json
+mcp.json
+.env
+.env.*
+*.sqlite*
+*.db
+*.db-*
+*.log
+~$*
+.DS_Store
+Thumbs.db
+node_modules/
+BuddyReview-Shots/
+BuddyReview-08/
+test-results/
+playwright-report/
+coverage/
+local/
+private/
+*.tmp
+*.bak

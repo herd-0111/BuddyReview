@@ -1,0 +1,142 @@
+const {chromium}=require('playwright'),path=require('node:path'),fs=require('node:fs'),assert=require('node:assert/strict')
+const Zip=require('./src/jszip.min.js'),root=__dirname,orig=fs.readFileSync(path.join(root,'examples','三季度经营回顾.pptx'))
+const dir=fs.mkdtempSync(path.join(require('os').tmpdir(),'test-br05-')),shots=process.env.BR_SHOTS||dir
+fs.mkdirSync(shots,{recursive:true})
+const put=(name,buffer)=>({name,mimeType:'application/octet-stream',buffer:Buffer.from(buffer)})
+const mime='application/vnd.openxmlformats-officedocument.presentationml.presentation'
+// Synthetic package mutations test XML evidence independently of Office's pixel output.
+async function fixture(change){
+ let z=await Zip.loadAsync(orig)
+ const read=p=>z.file(p).async('string')
+ let pp='ppt/presentation.xml',p=await read(pp),list=p.match(/<p:sldId [^>]*\/>/g)
+ if(change){
+  z.file(pp,p.replace(list.join(''),[list[2],list[1],list[3].replace('259','321'),list[0]].join('')))
+  const last='ppt/slides/slide4.xml'
+  z.file(last,(await read(last)).replace(/<p:sp>[\s\S]*?<\/p:sp>/g,'').replace('</p:spTree>','<p:sp><p:txBody><a:p><a:r><a:t>全新内容分隔页</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>'))
+ }
+ const page='ppt/slides/slide2.xml',rp='ppt/slides/_rels/slide2.xml.rels'
+ let s=await read(page)
+ s=s.replace('<p:cSld>','<p:cSld><p:bg><p:bgPr><a:gradFill/></p:bgPr></p:bg>')
+ if(change)s=s.replace(/<p:sp>[\s\S]*?<\/p:sp>/g,k=>k.includes('684 万')?k.replace('684 万','648 万').replace('3800"','4500"').replace('Microsoft YaHei','SimSun').replace(/<a:off x="\d+"/,'<a:off x="11100000"').replace('spAutoFit','noAutofit').replace('cy="914400"','cy="140000"'):k)
+ const pic=(id,x,r)=>'<p:pic><p:nvPicPr><p:cNvPr id="'+id+'" name="图像 '+id+'"/></p:nvPicPr><p:blipFill><a:blip r:embed="'+r+'"/></p:blipFill><p:spPr><a:xfrm><a:off x="'+x+'" y="2900000"/><a:ext cx="950000" cy="900000"/></a:xfrm></p:spPr></p:pic>'
+ const chart='<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="220" name="指标图"/></p:nvGraphicFramePr><p:xfrm><a:off x="1050000" y="2900000"/><a:ext cx="1600000" cy="1400000"/></p:xfrm><a:graphic><a:graphicData><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rChart"/></a:graphicData></a:graphic></p:graphicFrame>'
+ z.file(page,s.replace('</p:spTree>',pic(200,change?1200000:1300000,'rPic')+(!change?pic(205,8000000,'rOther'):'')+chart+'</p:spTree>'))
+ z.file(rp,(await read(rp)).replace('</Relationships>','<Relationship Id="rPic" Target="../media/same.png"/><Relationship Id="rOther" Target="../media/other.png"/><Relationship Id="rChart" Target="../charts/chart1.xml"/></Relationships>'))
+ z.file('ppt/charts/chart1.xml','<c:chartSpace xmlns:c="urn:chart"><c:ser><c:val><c:numRef><c:numCache><c:pt idx="0"><c:v>'+(change?98:81)+'</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:chartSpace>')
+ const pix=['iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+rRZkAAAAASUVORK5CYII=','iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=']
+ z.file('ppt/media/same.png',Buffer.from(pix[+change],'base64'));z.file('ppt/media/other.png',Buffer.from(pix[0],'base64'))
+ return z.generateAsync({type:'nodebuffer'})
+}
+let browser,p,server,errors=[]
+async function run(){
+ browser=await chromium.launch({executablePath:process.env.BRCHROME})
+ const ctx=await browser.newContext({viewport:{width:1480,height:900},deviceScaleFactor:1.3})
+ p=await ctx.newPage();p.setDefaultTimeout(6500)
+ p.on('pageerror',e=>{errors.push(e.message);console.error('Error',e.stack)})
+ const l=x=>p.locator(x),btn=(text,sel='#studio')=>p.locator(sel).getByRole('button',{name:text,exact:true}).first().click()
+ const dlg=t=>btn(t,'#modal')
+ const snap=async n=>{await p.mouse.move(1,1);await p.screenshot({path:path.join(shots,n+'.png')})}
+ const choose=async (action,file)=>{let listener=p.waitForEvent('filechooser');await action();await (await listener).setFiles(file)}
+ const url=require('url').pathToFileURL(path.join(root,'review.html')).href+'#demo05'
+ await p.goto(url)
+ await l('.mini.now').waitFor()
+ assert.equal(await l('.mini').count(),4)
+ assert((await l('#engine').innerText()).includes('内容预览'))
+ assert((await l('#dock').innerText()).includes('684 万 → 648 万'))
+ await snap('01-compare')
+ await btn('滑块');await l('.curtain input').fill('32')
+ assert.equal(await l('.curtain').evaluate(e=>e.style.getPropertyValue('--cut')),'32%')
+ await btn('切换');await btn('快速切换')
+ await btn('差异高亮');assert.equal(await l('.outline5').count(),0)
+ await btn('差异高亮');await l('#onlyChanged').check();assert.equal(await l('.mini').count(),1)
+ await btn('验收清单');await btn('滑块');await snap('02-checklist')
+ for(let width of [375,768,1024,1360]){
+  await p.setViewportSize({width,height:820})
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'overflow '+width)
+ }
+ await p.setViewportSize({width:1480,height:900})
+ console.log('Modes and breakpoints passed')
+ const file1=await fixture(false),file2=await fixture(true)
+ await btn('新建对比');await l('input[aria-label=上传原稿]').setInputFiles(put('原始稿.pptx',file1))
+ await l('input[aria-label=上传改稿]').setInputFiles(put('一稿.pptx',file2))
+ await dlg('开始对比')
+ await p.getByText('本机已保存',{exact:true}).waitFor()
+ let rows=await p.evaluate(()=>S.pairs.map(q=>[q.a,q.b,q.changes.map(c=>c.type+' '+c.detail),q.warnings.map(c=>c.type)]))
+ console.log(JSON.stringify(rows).slice(0,1200))
+ for(const [a,b] of [[0,3],[1,1],[2,0],[3,-1],[-1,2]])assert(rows.some(x=>x[0]===a&&x[1]===b),'pair '+a+' → '+b)
+ for(const term of ['图片已替换','删除图片','图片位置','字号','字体','位置','图表','数字','文字','越界','文字溢出','元素重叠','调序'])assert(JSON.stringify(rows).includes(term),term)
+ const safety=await p.evaluate(()=>{
+  const identical=pairsFor(S.pagesA,S.pagesA),inverse=pairsFor(S.pagesB,S.pagesA)
+  const manual=evaluateTask({rule:'auto',text:'删除渐变背景并美化内容'},S.pairs)
+  const nodata=evaluateTask({rule:'digits',text:'不修改数据'},[{id:'0:0',a:0,b:0,A:{nums:[]},B:{nums:[]},changes:[],warnings:[]}])
+  const font=(name,gap)=>evaluateTask({rule:'auto',text:'所有标题统一使用微软雅黑'},[{id:'0:0',a:0,b:0,B:{titles:[{fonts:[name],fontGap:gap,text:'主标题'}]}}]).status
+  return [identical.some(x=>x.changed),inverse.some(x=>x.changes.some(c=>c.detail.includes('新增图片'))),manual.status,nodata.status,font('Microsoft YaHei',false),font('宋体',false),font('Microsoft YaHei',true)]
+ })
+ assert.deepEqual(safety,[false,true,'无法自动判断','无法自动判断','已完成','未完成','等待人工确认'])
+ await btn('调整配对');await dlg('确认配对')
+ await btn('验收清单');await btn('添加要求')
+ await l('#body textarea').fill('1. 删除全部渐变背景。2. 不修改原始经营数据。\n3. 删除无意义英文。\n4. 第四页增加去年收入对比。\n5. 不新增任何经营目标。\n6. 所有标题统一使用微软雅黑。')
+ await dlg('拆分并预览');assert.equal(await l('.draft').count(),6)
+ await dlg('确认并检查')
+ const results=await p.evaluate(()=>S.tasks.map(t=>[t.result.status,t.result.evidence.length]))
+ console.log(results)
+ assert.equal(results[0][0],'部分完成');assert(results.every(x=>x[1]>0))
+ await l('#dock summary').first().click();await l('#dock .evidence').first().click();await l('.viewer.flip').waitFor()
+ await btn('人工确认');await l('#body select[aria-label=人工结论]').selectOption({label:'未完成'})
+ await dlg('保存结果');assert(await l('#body .danger').isVisible())
+ await l('#body textarea').last().fill('第二页仍有渐变背景。');await dlg('保存结果')
+ await choose(()=>btn('导入批注或提示词'),put('review.json',JSON.stringify({items:[{kind:'comment',page:2,quote:'销售收入',text:'增强主标题可读性。'}]})))
+ await dlg('确认并检查');assert.equal(await l('.entry5').count(),7)
+ await btn('问题');await l('#dock select').first().selectOption('已接受')
+ await btn('导出报告');let dl=p.waitForEvent('download');await dlg('JSON 明细')
+ const report=JSON.parse(fs.readFileSync(await (await dl).path(),'utf8'))
+ assert.equal(report.tasks.length,7);assert(report.tasks[0].result.manual);assert.equal(report.issues[0].state,'已接受')
+ await choose(()=>btn('新增一轮'),put('二稿.pptx',file2))
+ await l('.project .names').filter({hasText:'二稿.pptx'}).waitFor()
+ assert(await p.evaluate(()=>S.pairs.every(q=>!q.changed)&&S.tasks[1].result.status==='等待人工确认'&&S.tasks[1].result.evidence.some(e=>e.base===0&&e.detail.includes('684'))))
+ await btn('验收清单');await l('#dock summary').nth(1).click()
+ await l('#dock .evidence').filter({hasText:'684'}).first().click();await dlg('返回验收')
+ assert(await p.evaluate(()=>S.issues.some(i=>i.detail.includes('本轮未改动')&&i.state==='未解决'&&i.detail.includes('684'))))
+ console.log('First-round number error still detected after an unchanged second round.')
+ await btn('确认定稿');await dlg('确认此版本')
+ await btn('时间线');await p.getByText('本机已保存',{exact:true}).waitFor();assert.equal(await l('.event5').count(),3)
+ await snap('03-timeline');await p.reload();await btn('我的项目');await dlg('打开');await l('.project .names').filter({hasText:'二稿.pptx'}).waitFor()
+ await btn('时间线');assert.equal(await l('.event5').count(),3)
+ assert((await l('.event5').first().innerText()).includes('最终确认稿'))
+ let dl1=p.waitForEvent('download');await btn('下载版本 0')
+ assert(fs.readFileSync(await (await dl1).path()).equals(file1))
+ await btn('选两版');await l('#body select').first().selectOption('0');await dlg('开始对比')
+ await p.waitForFunction(()=>S.left===0&&S.right===2)
+ await btn('时间线');await l('.event5').nth(1).getByText('查看本轮',{exact:true}).click();await p.waitForFunction(()=>S.left===0&&S.right===1);await btn('验收清单')
+ assert((await l('.entry5').first().innerText()).includes('第二页仍有渐变'))
+ await btn('我的项目');await l('.prList .only').first().click();assert((await l('#body').innerText()).includes('不会删除'))
+ await dlg('取消');await l('.prList>.line').first().waitFor();assert.equal(await l('.prList>.line').count(),1)
+ await l('.prList .only').first().click();await dlg('确认删除项目副本')
+ await l('.prList p').waitFor()
+ await dlg('新建对比')
+ await l('#modal input[aria-label=上传原稿]').setInputFiles(put('原文.md','标题\n项目期限 90 天。'))
+ await l('#modal input[aria-label=上传改稿]').setInputFiles(put('修改.md','标题\n项目期限 80 天。'))
+ await dlg('开始对比');await p.getByText('本机已保存',{exact:true}).waitFor()
+ await btn('我的项目');await dlg('清空历史');await dlg('确认清空全部历史');await l('.prList p').waitFor()
+ assert.equal(await p.evaluate(async()=> (await transact(s=>s.getAll())).length),0)
+ assert(fs.readFileSync(path.join(root,'examples','三季度经营回顾.pptx')).equals(orig))
+ console.log('Saved files, manual evidence, versions, decisions, re-open, download, delete, clear passed')
+ if(!process.env.BR_SKIP_OFFICE){
+  process.env.BR_NO_OPEN='1';process.env.BR_PORT='31961';server=require('./desktop.cjs')
+  await p.goto('http://127.0.0.1:31961/#demo05')
+  await p.waitForFunction(()=>S&&S.engine!=='渲染中'&&(S.engine==='LibreOffice 实景'||S.note.includes('降级')),null,{timeout:190000})
+  console.log(await l('#engine').innerText())
+  if(process.env.BR_REQUIRE_OFFICE)assert.equal(await l('.preview img').count(),2)
+  await btn('滑块');await snap('04-office');await btn('并排');await snap('05-officeside');await btn('验收清单');await btn('滑块');await snap('06-officecheck');await btn('时间线');await snap('07-officehistory')
+  if(process.env.BR_REQUIRE_OFFICE){
+   await choose(()=>btn('新增一轮'),put('三季度经营回顾-校正稿.pptx',orig))
+   await l('.project .names').filter({hasText:'校正稿.pptx'}).waitFor()
+   await p.waitForFunction(()=>S.engine==='LibreOffice 实景'||S.note.includes('降级'),null,{timeout:190000})
+   assert(await p.evaluate(()=>S.issues.some(t=>t.reverted&&t.state==='已解决'&&t.detail.includes('648')&&t.detail.includes('684'))))
+   await btn('时间线');await btn('确认定稿');await dlg('确认此版本');await snap('08-restored')
+   console.log('Detected a documented correction to the original number in the third file.')
+  }
+ }
+ assert.deepEqual(errors,[]);console.log('PASS',shots)
+}
+run().catch(async e=>{console.error(e.stack);if(p){console.log((await p.locator('body').innerText()).slice(-410));await p.screenshot({path:path.join(shots,'fail.png')})}process.exitCode=1}).finally(async()=>{await browser?.close();if(server?.close)server.close();process.exit(process.exitCode||0)})
